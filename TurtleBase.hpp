@@ -28,6 +28,61 @@ depends:
 #include "timebase.hpp"
 #include "transform.hpp"
 
+struct TurtleBaseParam
+{
+  // 大 Yaw DM4310（4:1 减速比）参数
+  LibXR::PID<float>::Param pid_big_follow = {1.0f, 3.0f, 0.0f, 0.0f, 0.0f, 3.0f, false};
+  LibXR::PID<float>::Param pid_big_angle = {1.0f, 8.0f, 0.0f, 0.002f, 0.0f, 6.0f, true};
+  LibXR::PID<float>::Param pid_big_omega = {1.0f, 0.8f, 1.0f, 0.0f, 0.5f, 4.0f, false};
+  float big_yaw_zero = -1.557231f;
+  float big_yaw_ratio = 4.0f;
+  float big_yaw_follow_sign = 1.0f;
+  float small_yaw_deadband = 0.03f;
+  float big_yaw_follow_slew = 4.0f;  ///< FOLLOW 模式下大 Yaw 目标角速率上限 (rad/s)
+  bool big_yaw_imu_reverse = false;
+  float hold_vel_tol = 0.12f;
+  uint32_t hold_settle_ms = 40U;
+
+  // 拨弹盘 M2006 参数
+  LibXR::PID<float>::Param pid_trig_speed = {1.0f, 0.008f, 0.0128f, 0.0f, 4.6875f, 0.9f, false};
+  LibXR::PID<float>::Param pid_trig_angle = {1.0f, 10.0f, 0.0f, 0.0f, 0.0f, 12.0f, false};
+  float trig_reduction_ratio = 36.0f;
+  uint8_t bullets_per_rev = 8U;
+  float manual_shots_per_sec = 8.0f;
+  float fire_rate_ramp = 10.0f;
+  float stop_brake_curr_norm = 0.3f;
+  float stop_release_rotor_rpm = 36.0f;
+  float jam_curr_norm_threshold = 0.88f;
+  float jam_torque_threshold = 0.027f;
+  uint32_t jam_confirm_ms = 300U;
+  uint32_t jam_process_ms = 1000U;
+  float jam_motion_reset_rad = 0.314159f;
+  float jam_back_angle_rad = 0.261799f;
+  float jam_arrive_rad = 0.5f;
+  float heat_per_shot = 10.0f;
+  float heat_margin = 10.0f;
+
+  // 保鲜超时参数
+  uint32_t ctrl_sync_timeout_ms = 100U;
+  uint32_t imu_timeout_ms = 50U;
+  uint32_t small_yaw_timeout_ms = 100U;
+  uint32_t ref_timeout_ms = 500U;
+
+  // Topic 名
+  const char* ctrl_sync_topic = "sentry_ctrl_sync";
+  const char* small_yaw_topic = "small_yaw_angle";
+  const char* big_yaw_euler_topic = "big_yaw_euler";
+  const char* big_yaw_gyro_topic = "big_yaw_gyro";
+  const char* yaw_angle_topic = "yawmotor_angle";
+  const char* pit_angle_topic = "pitchmotor_angle";
+  const char* base_status_topic = "turtle_base_status";
+  const char* bullet_count_topic = "launcher_bullet_count";
+  const char* launcher_ref_topic = "launcher_ref";
+
+  uint32_t task_stack_depth = 2048U;
+  LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
+};
+
 /**
  * @brief 2027 新龟哨下板控制模块（1 kHz 主环 + 5 拍拨弹慢环）。
  *        Lower-board big yaw controller, gated M2006 feeder with virtual heat
@@ -44,60 +99,7 @@ class TurtleBase
     PROCESS = 3U,
   };
 
-  struct Param
-  {
-    // 大 Yaw DM4310（4:1 减速比）参数
-    LibXR::PID<float>::Param pid_big_follow = {1.0f, 3.0f, 0.0f, 0.0f, 0.0f, 3.0f, false};
-    LibXR::PID<float>::Param pid_big_angle = {1.0f, 8.0f, 0.0f, 0.002f, 0.0f, 6.0f, true};
-    LibXR::PID<float>::Param pid_big_omega = {1.0f, 0.8f, 1.0f, 0.0f, 0.5f, 4.0f, false};
-    float big_yaw_zero = -1.557231f;
-    float big_yaw_ratio = 4.0f;
-    float big_yaw_follow_sign = 1.0f;
-    float small_yaw_deadband = 0.03f;
-    float big_yaw_follow_slew = 4.0f;  ///< FOLLOW 模式下大 Yaw 目标角速率上限 (rad/s)
-    bool big_yaw_imu_reverse = false;
-    float hold_vel_tol = 0.12f;
-    uint32_t hold_settle_ms = 40U;
-
-    // 拨弹盘 M2006 参数
-    LibXR::PID<float>::Param pid_trig_speed = {1.0f, 0.008f, 0.0128f, 0.0f, 4.6875f, 0.9f, false};
-    LibXR::PID<float>::Param pid_trig_angle = {1.0f, 10.0f, 0.0f, 0.0f, 0.0f, 12.0f, false};
-    float trig_reduction_ratio = 36.0f;
-    uint8_t bullets_per_rev = 8U;
-    float manual_shots_per_sec = 8.0f;
-    float fire_rate_ramp = 10.0f;
-    float stop_brake_curr_norm = 0.3f;
-    float stop_release_rotor_rpm = 36.0f;
-    float jam_curr_norm_threshold = 0.88f;
-    float jam_torque_threshold = 0.027f;
-    uint32_t jam_confirm_ms = 300U;
-    uint32_t jam_process_ms = 1000U;
-    float jam_motion_reset_rad = 0.314159f;
-    float jam_back_angle_rad = 0.261799f;
-    float jam_arrive_rad = 0.5f;
-    float heat_per_shot = 10.0f;
-    float heat_margin = 10.0f;
-
-    // 保鲜超时参数
-    uint32_t ctrl_sync_timeout_ms = 100U;
-    uint32_t imu_timeout_ms = 50U;
-    uint32_t small_yaw_timeout_ms = 100U;
-    uint32_t ref_timeout_ms = 500U;
-
-    // Topic 名
-    const char* ctrl_sync_topic = "sentry_ctrl_sync";
-    const char* small_yaw_topic = "small_yaw_angle";
-    const char* big_yaw_euler_topic = "big_yaw_euler";
-    const char* big_yaw_gyro_topic = "big_yaw_gyro";
-    const char* yaw_angle_topic = "yawmotor_angle";
-    const char* pit_angle_topic = "pitchmotor_angle";
-    const char* base_status_topic = "turtle_base_status";
-    const char* bullet_count_topic = "launcher_bullet_count";
-    const char* launcher_ref_topic = "launcher_ref";
-
-    uint32_t task_stack_depth = 2048U;
-    LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
-  };
+  using Param = TurtleBaseParam;
 
   TurtleBase(Motor& motor_big_yaw, Motor& motor_feeder, Chassis<Omni>& chassis,
              const Param& param = {})
@@ -457,7 +459,8 @@ class TurtleBase
     Referee::LauncherPack ref_data{};
     TurtleSentry::TurtleBaseStatus last_pub_status{};
 
-    topic_pit_angle_.Publish(0.0f);
+    float zero_pit = 0.0f;
+    topic_pit_angle_.Publish(zero_pit);
 
     while (true)
     {
@@ -558,7 +561,7 @@ class TurtleBase
       // 大 Yaw 控制环（1 kHz）
       const bool big_ok = (motor_big_yaw_.Update() == LibXR::ErrorCode::OK);
       const auto& fb_big = motor_big_yaw_.GetFeedback();
-      const float big_yaw_rel =
+      float big_yaw_rel =
           WrapPi((fb_big.position - param_.big_yaw_zero) / param_.big_yaw_ratio);
       if (big_ok && std::isfinite(big_yaw_rel))
       {
