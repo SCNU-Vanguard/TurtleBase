@@ -348,6 +348,8 @@ class TurtleBase
   {
     if (sync_sub.Available())
     {
+      // 跨板同步帧以 state_seq != 0 判定有效并刷新同步时间戳
+      // Accept SentryCtrlSync when state_seq != 0 and refresh sync freshness timestamp
       state.sync_data = sync_sub.GetData();
       state.has_sync = (state.sync_data.state_seq != 0U);
       if (state.has_sync)
@@ -358,6 +360,8 @@ class TurtleBase
     }
     if (small_yaw_sub.Available())
     {
+      // 仅采纳有限的小 Yaw 相对角，丢弃 NaN/Inf 脏帧
+      // Accept small-yaw relative angle only if finite
       state.small_yaw_angle = small_yaw_sub.GetData();
       if (std::isfinite(state.small_yaw_angle))
       {
@@ -368,6 +372,8 @@ class TurtleBase
     }
     if (big_euler_sub.Available())
     {
+      // 仅采纳三轴全有限的大 Yaw 欧拉角
+      // Accept big-yaw Euler sample only when all axes are finite
       state.big_euler = big_euler_sub.GetData();
       if (std::isfinite(state.big_euler.Yaw()) &&
           std::isfinite(state.big_euler.Pitch()) && std::isfinite(state.big_euler.Roll()))
@@ -379,6 +385,8 @@ class TurtleBase
     }
     if (big_gyro_sub.Available())
     {
+      // 仅采纳三轴全有限的大 Yaw 陀螺仪角速度
+      // Accept big-yaw gyro sample only when all axes are finite
       state.big_gyro = big_gyro_sub.GetData();
       if (std::isfinite(state.big_gyro.x()) && std::isfinite(state.big_gyro.y()) &&
           std::isfinite(state.big_gyro.z()))
@@ -390,6 +398,7 @@ class TurtleBase
     }
     if (chassis_cmd_sub.Available())
     {
+      // 缓存原始底盘指令并标记边沿待发布 / Cache raw chassis cmd and flag edge publish
       state.chassis_cmd_in = chassis_cmd_sub.GetData();
       state.has_chassis_cmd_edge = true;
       chassis_cmd_sub.StartWaiting();
@@ -408,6 +417,9 @@ class TurtleBase
    */
   void UpdateAuthEpoch(bool sync_fresh, LoopState& state)
   {
+    // 跨板链路从保鲜转为超时失联时递增 auth_epoch_，强制重连后由上板回显确认防重放
+    // Increment auth_epoch_ on fresh-to-stale transition so upper board must re-ack on
+    // recovery
     if (!sync_fresh)
     {
       if (state.link_was_fresh)
@@ -440,6 +452,9 @@ class TurtleBase
   void StepHoldMode(float dt, const Motor::Feedback& fb_big, float big_ins_yaw,
                     float big_ins_gyro_z, LoopState& state)
   {
+    // HOLD 模式：惯性系锁住切入时的 big_target_yaw，角速度静止满 hold_settle_ms 后回显
+    // hold_seq HOLD mode: lock inertial yaw; echo hold_seq once |gyro_z| stays within
+    // hold_vel_tol for hold_settle_ms
     if (std::fabs(big_ins_gyro_z) <= param_.hold_vel_tol)
     {
       if (state.hold_settle_acc_ms < param_.hold_settle_ms)
@@ -481,6 +496,9 @@ class TurtleBase
   void StepDirectMode(float dt, const Motor::Feedback& fb_big, float big_ins_yaw,
                       float big_ins_gyro_z, LoopState& state)
   {
+    // DIRECT 模式：串级 PID 跟踪上板下发的世界系绝对角目标（非有限时回退保持当前角）
+    // DIRECT mode: cascade PID tracking upper-board world yaw setpoint (fallback to
+    // current yaw)
     state.hold_ack_seq = 0U;
     const float target = std::isfinite(state.sync_data.big_yaw_target)
                              ? state.sync_data.big_yaw_target
@@ -512,7 +530,11 @@ class TurtleBase
                         const Motor::Feedback& fb_big, float big_yaw_rel,
                         LoopState& state)
   {
-    // 实测 fb_big.omega 本身即输出轴角速度 (1x)，不再除以 big_yaw_ratio
+    // LOCK_ZERO 模式（缩头/伸展防撞零位锁定）：
+    // 1) 双窗滞回判定锁定有效：初锁要求 |big_yaw_rel| <= 0.06 rad 且静止 hold_settle_ms；
+    //    锁稳后放宽至 lock_hold_tol_angle/vel，避免底盘旋转扰动误清零回显
+    // 1) Two-window hysteresis for lock validity: tight entry gate -> wider hold gate
+    // during spin 实测 fb_big.omega 本身即输出轴角速度 (1x)，不再除以 big_yaw_ratio
     const float big_rel_omega = fb_big.omega;
     const bool motor_holding = big_ok && (fb_big.state == 1U) && (fb_big.temp <= 90.0f);
     if (!state.lock_valid_now)
@@ -554,6 +576,9 @@ class TurtleBase
       state.hold_ack_seq = 0U;
     }
 
+    // 2) LOCK_ZERO
+    // 下底盘旋转角速度/角加速度规划：仅在锁稳后放行底盘旋转并计算实际角加速度 2) Spin
+    // rate & acceleration planner: allow chassis rotation only after lock_valid_now
     const float prev_shrink_omega_sp = state.shrink_omega_sp;
     const float raw_z = (sync_fresh && (state.sync_data.chassis_mode != 0U) &&
                          state.lock_valid_now && std::isfinite(state.chassis_cmd_in.z))
@@ -566,6 +591,8 @@ class TurtleBase
     const float shrink_alpha_applied =
         (state.shrink_omega_sp - prev_shrink_omega_sp) / dt;
 
+    // 3) 相对零位平滑斜坡轨迹规划（限制位置引导速度与加速度）
+    // 3) Smooth relative-zero approach trajectory (rate & accel limited)
     const float dist_to_zero = -state.big_lock_rel_sp;
     const float desired_v_ref = std::clamp(6.0f * dist_to_zero, -1.5f, 1.5f);
     const float dv_max = 4.0f * dt;
@@ -573,6 +600,9 @@ class TurtleBase
         std::clamp(desired_v_ref - state.big_lock_vel_sp, -dv_max, dv_max);
     state.big_lock_rel_sp = WrapPi(state.big_lock_rel_sp + state.big_lock_vel_sp * dt);
 
+    // 4) 零位锁死 PD + 抗饱和积分 + 底盘角加速度惯性前馈，输出限幅 [-3.5, 3.5] N·m
+    // 4) Zero-lock PD + conditional anti-windup I + chassis spin-accel FF, clamped to
+    // +-3.5 N*m
     const float lock_err = WrapPi(state.big_lock_rel_sp - big_yaw_rel);
     const float pd_torque =
         7.2f * lock_err + 1.2f * (state.big_lock_vel_sp - big_rel_omega);
@@ -614,6 +644,9 @@ class TurtleBase
   void StepFollowMode(float dt, bool small_yaw_fresh, const Motor::Feedback& fb_big,
                       float big_ins_gyro_z, LoopState& state)
   {
+    // FOLLOW 伸头主从模式：小 Yaw 超出死区后生成限幅角速度设定点，内环闭环大 Yaw
+    // 惯性角速度 FOLLOW mode: apply small_yaw_deadband -> slewed omega_sp -> big-yaw
+    // inertial rate loop
     state.hold_ack_seq = 0U;
     float omega_sp = 0.0f;
     if (small_yaw_fresh && (std::fabs(state.small_yaw_angle) > param_.small_yaw_deadband))
@@ -661,6 +694,9 @@ class TurtleBase
                                              float big_yaw_rel, float big_ins_yaw,
                                              float big_ins_gyro_z, LoopState& state)
   {
+    // 安全降级仲裁：跨板同步超时、电机离线或非 LOCK_ZERO 模式下大 Yaw IMU 超时均回落
+    // RELAX Safety arbitration: drop to RELAX on sync timeout, motor offline, or IMU loss
+    // outside LOCK_ZERO
     auto big_mode =
         sync_fresh ? static_cast<TurtleSentry::BigYawMode>(state.sync_data.big_yaw_mode)
                    : TurtleSentry::BigYawMode::RELAX;
@@ -671,6 +707,8 @@ class TurtleBase
 
     if (big_mode == TurtleSentry::BigYawMode::RELAX)
     {
+      // 失能清理：释放 DM4310 并清零全部 PID 与锁定/握手状态
+      // RELAX cleanup: disable motor torque and clear PIDs and lock/handshake state
       motor_big_yaw_.Relax();
       pid_big_follow_.Reset();
       pid_big_angle_.Reset();
@@ -686,6 +724,8 @@ class TurtleBase
 
     if (big_mode != state.prev_big_mode)
     {
+      // 模式切换沿：复位串级 PID 并以当前惯性角/相对角初始化目标设定点，实现无冲击切换
+      // Mode edge: reset PIDs and initialize HOLD/LOCK_ZERO setpoints from current angles
       pid_big_follow_.Reset();
       pid_big_angle_.Reset();
       pid_big_omega_.Reset();
@@ -743,8 +783,13 @@ class TurtleBase
   void DispatchChassisCmd(LibXR::MicrosecondTimestamp now_us, bool sync_fresh,
                           TurtleSentry::BigYawMode big_mode, LoopState& state)
   {
+    // 依据同步保鲜状态提取上板请求底盘模式 (0=RELAX, 1=INDEPENDENT, 2=ROTOR, 3=FOLLOW)
+    // Extract requested ChassisMode when sync is fresh, else force RELAX (0)
     uint8_t target_chassis_mode = sync_fresh ? state.sync_data.chassis_mode : 0U;
     CMD::ChassisCMD cmd_out = state.chassis_cmd_in;
+    // 安装方向旋转 180° 补偿：对平移指令 x/y 取反，旋转 z 保持右手系正方向不变
+    // 180-deg inverted-mount compensation: negate translation x/y while preserving yaw
+    // sign z
     if (param_.chassis_cmd_flip_180)
     {
       cmd_out.x = -cmd_out.x;
@@ -752,6 +797,10 @@ class TurtleBase
     }
     if (big_mode == TurtleSentry::BigYawMode::LOCK_ZERO)
     {
+      // LOCK_ZERO 期间将 Chassis<Omni> 切至 INDEPENDENT (1) 并由 shrink_omega_sp 直接规划
+      // z 轴旋转速率， 随后以 5 ms / 边沿节拍发布 chassis_cmd_shaped 供 Omni 执行 4
+      // 轮逆解与 PowerControl 限功率闭环 In LOCK_ZERO: force Chassis<Omni> to INDEPENDENT
+      // (1) with shaped z spin rate at 5 ms / edge rate
       target_chassis_mode =
           (sync_fresh && (state.sync_data.chassis_mode != 0U)) ? 1U : 0U;
       cmd_out.z = std::clamp(
@@ -766,6 +815,8 @@ class TurtleBase
     }
     else
     {
+      // 常规模式透传原始 z 并按 10 ms / 边沿节拍发布 chassis_cmd_shaped 至 Chassis<Omni>
+      // Normal modes: pass through cmd_out at 10 ms / edge rate to Chassis<Omni>
       state.shrink_omega_sp = 0.0f;
       if (state.has_chassis_cmd_edge ||
           ((now_us - state.last_cmd_pub_us).ToMillisecond() >= 10U))
@@ -776,6 +827,9 @@ class TurtleBase
       }
     }
 
+    // 模式变化沿转发给 Chassis<Omni>（4 轮全向逆解、PowerControl 功率限制与 M3508
+    // 速度闭环在 Omni 内执行） Forward ChassisMode edge to Chassis<Omni> (4-omni IK,
+    // PowerControl, and M3508 loops run inside Omni)
     if (target_chassis_mode != state.last_chassis_mode)
     {
       chassis_.EventHandler(target_chassis_mode);
@@ -797,6 +851,9 @@ class TurtleBase
   void PublishBaseStatus(LibXR::MicrosecondTimestamp now_us, bool big_ok,
                          LoopState& state)
   {
+    // 组装下板状态帧：携带重授权 auth_epoch_、稳态握手 hold_ack_seq
+    // 及电机在线/零位锁定标志 Build TurtleBaseStatus (bullet_count fixed at 0 since
+    // feeder runs on TurtleHead)
     TurtleSentry::TurtleBaseStatus status_now{};
     status_now.auth_epoch = auth_epoch_;
     status_now.bullet_count = 0U;
@@ -805,6 +862,8 @@ class TurtleBase
         (big_ok ? TurtleSentry::TurtleBaseStatus::FLAG_BIG_YAW_ONLINE : 0U) |
         (state.lock_valid_now ? TurtleSentry::TurtleBaseStatus::FLAG_LOCK_VALID : 0U);
 
+    // 关键字段变化边沿立即发布，其余按 10 ms 周期回传给上板
+    // Publish on state edge or every 10 ms to upper board
     const bool status_edge =
         (status_now.auth_epoch != state.last_pub_status.auth_epoch) ||
         (status_now.hold_ack_seq != state.last_pub_status.hold_ack_seq) ||
@@ -856,6 +915,8 @@ class TurtleBase
                  chassis_cmd_sub);
       const float dt = ComputeDt(now_us, state.last_step_us);
 
+      // 判定跨板同步、大 Yaw IMU 与小 Yaw 相对角话题保鲜状态，失联沿递增 auth_epoch_
+      // Evaluate topic freshness windows and advance auth_epoch_ on sync link loss
       const bool sync_fresh =
           state.has_sync &&
           ((now_us - state.last_sync_us).ToMillisecond() <= param_.ctrl_sync_timeout_ms);
@@ -869,6 +930,9 @@ class TurtleBase
 
       UpdateAuthEpoch(sync_fresh, state);
 
+      // 更新大 Yaw DM4310 反馈并换算 4:1 减速后的相对底盘机械角，供 LOCK_ZERO 与 Omni
+      // 跟随使用 Update big-yaw DM4310 feedback and publish 4:1 reduced relative angle
+      // for Omni follow
       const bool big_ok = (motor_big_yaw_.Update() == LibXR::ErrorCode::OK);
       const auto& fb_big = motor_big_yaw_.GetFeedback();
       float big_yaw_rel =
