@@ -14,6 +14,10 @@ depends:
 #include <cmath>
 #include <cstdint>
 
+// clang-format off
+#include "transform.hpp"
+// clang-format on
+
 #include "Chassis.hpp"
 #include "Motor.hpp"
 #include "Omni.hpp"
@@ -24,7 +28,6 @@ depends:
 #include "pid.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
-#include "transform.hpp"
 
 /**
  * @brief 2027 哨兵下板大 Yaw 与底盘中继配置参数。
